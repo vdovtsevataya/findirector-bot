@@ -93,7 +93,8 @@ def defaults(s):
 
 def debt_rate(s):
     """Полная ставка по долгу, которую видит игрок."""
-    return s["rate"] + s["spread"] + (2 if s["lev"] > 3.5 else 0)
+    spread = s["spread"] + sum(x["v"] for x in s["mods"] if x["t"] == "spread")
+    return s["rate"] + max(0.5, spread + (2 if s["lev"] > 3.5 else 0))
 
 
 def allowed(s, key, v):
@@ -163,7 +164,7 @@ def step(s, d):
           "spread": spread, "rate": rate, "eq": eq, "lev": lev, "margin": ebitda / rev,
           "cash": cash, "debt": debt, "B": B}
     pre = {"cash": s["cash"], "debt": s["debt"], "lev": s["lev"], "rate": s["rate"],
-           "rev": s["last_rev"], "B": s["B"], "debt_rate": debt_rate(s)}
+           "rev": s["last_rev"], "B": s["B"], "debt_rate": debt_rate(s), "roi": invest_return(s)}
     log = s["log"] + [{"q": s["q"], "ev": ev, "d": dict(d), "pre": pre, "pl": pl}]
     new_s = dict(s, q=s["q"] + 1, cash=cash, debt=debt, B=B, rate=rate, mods=ticked,
                  emerg=emerg, lev=lev, div=s["div"] + d["div"], hist=hist,
@@ -188,3 +189,22 @@ def grade_of(s):
 
 def q_label(q):
     return f"{q % 4 + 1} кв. {START_YEAR + q // 4}"
+
+
+def _mod_sum(s, t):
+    return sum(x["v"] for x in s["mods"] if x["t"] == t)
+
+
+def invest_return(s):
+    """Годовая доходность последнего вложенного рубля в мощности, до налога, %.
+    Считается по той же формуле выручки, что и step(): убывающая отдача от роста мощностей."""
+    demand = 1 + _mod_sum(s, "demand") / 100
+    margin = 0.22 + _mod_sum(s, "margin") / 100
+    rev = 144 * (s["B"] / 400) ** 0.9 * demand
+    per_q = 0.9 * rev / s["B"] * margin - 0.015   # прирост EBITDA минус износ на рубль
+    return per_q * 4 * 100
+
+
+def debt_cost_after_tax(s):
+    """Стоимость долга после налога: проценты уменьшают налог на прибыль 20%."""
+    return debt_rate(s) * 0.8

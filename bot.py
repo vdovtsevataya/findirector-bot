@@ -14,6 +14,7 @@ from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message
 import views
 from analysis import render_report
 from engine import NQ, allowed, current_event, defaults, new_game, q_label, step
+from parse import parse_decision
 
 router = Router()
 # Игры хранятся в памяти: user_id -> {"G": состояние, "D": решения, "R": итог квартала}
@@ -62,9 +63,10 @@ async def cb_rules(cb: CallbackQuery):
 async def cb_start(cb: CallbackQuery):
     G = new_game()
     D = defaults(G)
-    GAMES[cb.from_user.id] = {"G": G, "D": D, "R": None}
+    GAMES[cb.from_user.id] = {"G": G, "D": D, "R": None, "mid": None}
     await cb.answer("Поехали!")
-    await cb.message.answer(views.play_text(G, D), reply_markup=views.play_kb(G, D))
+    sent = await cb.message.answer(views.play_text(G, D), reply_markup=views.play_kb(G, D))
+    GAMES[cb.from_user.id]["mid"] = sent.message_id
 
 
 @router.callback_query(F.data.startswith("set:"))
@@ -125,7 +127,8 @@ async def cb_next(cb: CallbackQuery):
                                 reply_markup=views.end_kb())
     else:
         g["D"] = defaults(G)
-        await cb.message.answer(views.play_text(G, g["D"]), reply_markup=views.play_kb(G, g["D"]))
+        sent = await cb.message.answer(views.play_text(G, g["D"]), reply_markup=views.play_kb(G, g["D"]))
+        g["mid"] = sent.message_id
 
 
 @router.callback_query(F.data == "report")
@@ -134,6 +137,33 @@ async def cb_report(cb: CallbackQuery):
     await cb.answer()
     if g and g["G"]["log"]:
         await cb.message.answer(render_report(g["G"]))
+
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def on_text(m: Message, bot: Bot):
+    """Решение, написанное своими словами: «вложить 45, взять 70»."""
+    g = GAMES.get(m.from_user.id)
+    if not g or g["G"]["over"] or g["G"]["q"] >= NQ:
+        await m.answer("Чтобы начать игру, нажмите /start")
+        return
+    changes, errors = parse_decision(m.text, g["G"])
+    if not changes and not errors:
+        await m.answer("Не понял решение. Напишите, например: <i>вложить 45</i>, <i>взять 70</i>, "
+                       "<i>погасить 30</i>, <i>дивиденды 5</i>. Можно несколько сразу.")
+        return
+    g["D"].update(changes)
+    if errors:
+        await m.answer("⚠️ " + "\n⚠️ ".join(errors))
+    if not changes:
+        return
+    # убираем кнопки у прежнего экрана хода и присылаем обновлённый
+    if g.get("mid"):
+        try:
+            await bot.edit_message_reply_markup(chat_id=m.chat.id, message_id=g["mid"], reply_markup=None)
+        except TelegramBadRequest:
+            pass
+    sent = await m.answer(views.play_text(g["G"], g["D"]), reply_markup=views.play_kb(g["G"], g["D"]))
+    g["mid"] = sent.message_id
 
 
 async def main():

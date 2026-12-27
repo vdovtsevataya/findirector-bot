@@ -55,10 +55,8 @@ def analyze(s):
             diff = vals[best] - vals[d["ev"]]
             chosen, better = ev["choices"][d["ev"]], ev["choices"][best]
             if diff >= 1.5:
-                add(q, f"«{ev['title']}»: неудачная реакция",
-                    f"Выбрали «{chosen['t']}», а «{better['t']}» дало бы примерно "
-                    f"{nf(diff, 1)} млн чистыми. Сравнивайте разовую цену решения с ущербом "
-                    f"за всё время действия события.", diff)
+                add(q, f"Реакция на событие «{ev['title']}»",
+                    f"Выбрали «{chosen['t']}», а «{better['t']}» сэкономило бы ≈{nf(diff, 1)} млн.", diff)
             elif best == d["ev"] and better["cost"] > 0:
                 good_choices += 1
 
@@ -103,39 +101,65 @@ def analyze(s):
                 f". Банк поднял спред на 2 п.п. и запретил дивиденды; под штрафом прошло "
                 f"{penalty_q} кв.", cost, "bad")
 
-        # 5. Дорогой кредит без дела
-        if d["debt"] > 0 and pre["debt_rate"] >= 20 and d["capex"] < d["debt"] and pre["cash"] > 40:
+        # 5. Кредит взяли, но в дело не пустили
+        if d["debt"] > 0 and pre["cash"] > 40 and d["capex"] < d["debt"]:
             idle = d["debt"] - d["capex"]
-            cost = idle * (pl["spread"] + 4) / 400 * rem * TAX
-            add(q, "Дорогой кредит лёг на счёт",
-                f"Заняли {nf(d['debt'])} млн под ~{nf(pre['debt_rate'], 1)}%, а вложили только {nf(d['capex'])}. "
-                f"Деньги на счёте приносят на {nf(pl['spread'] + 4, 1)} п.п. меньше, чем стоит долг.", cost)
+            cash_y = pl["rate"] - 4
+            cost = idle * (pre["debt_rate"] - cash_y) / 400 * rem * TAX
+            if cost >= 1:
+                add(q, "Кредит не пустили в дело",
+                    f"Взяли {nf(d['debt'])} млн под {nf(pre['debt_rate'], 1)}%, а вложили {nf(d['capex'])}. "
+                    f"Чужие деньги выгодны, только когда работают: на счёте они приносили лишь {nf(cash_y, 1)}%.",
+                    cost)
 
-    # 6. Лишние деньги при долге (суммарно)
-    carry, idle_qs = 0.0, []
+        # 6. Росли в долг, когда вложения уже не окупали кредит
+        if d["debt"] > 0 and d["capex"] >= 30 and d["capex"] >= d["debt"] * 0.6 and pre["roi"] < pre["debt_rate"]:
+            gap = pre["debt_rate"] - pre["roi"]
+            cost = min(d["debt"], d["capex"]) * gap / 400 * rem * TAX
+            add(q, "Вложения не окупали кредит",
+                f"Заняли {nf(d['debt'])} млн под {nf(pre['debt_rate'], 1)}% и вложили {nf(d['capex'])}, "
+                f"а оборудование давало уже только ≈{nf(pre['roi'])}% в год. Проект стоило не финансировать в долг.",
+                cost)
+
+        # 7. Погасили дешёвый долг, хотя вложения окупались
+        if d["debt"] < 0 and pre["roi"] > pre["debt_rate"] + 1 and pre["lev"] < 2.5:
+            gap = pre["roi"] - pre["debt_rate"]
+            cost = -d["debt"] * gap / 400 * rem * TAX
+            if cost >= 1:
+                add(q, "Погасили выгодный кредит",
+                    f"Вернули {nf(-d['debt'])} млн, хотя оборудование приносило ≈{nf(pre['roi'])}% в год, "
+                    f"а кредит стоил {nf(pre['debt_rate'], 1)}% (после налога {nf(pre['debt_rate'] * 0.8, 1)}%). "
+                    f"Чужие деньги дешевле своих: эти деньги лучше было вложить.", cost)
+
+    # 8. Деньги лежали без дела (суммарно)
+    lost, idle_qs, roi_seen = 0.0, [], []
     for e in log:
-        pl = e["pl"]
-        excess = max(0.0, min(pl["cash"] - CASH_BUFFER, pl["debt"]))
-        if excess > 30:
+        pl, pre = e["pl"], e["pre"]
+        excess = max(0.0, pl["cash"] - CASH_BUFFER)
+        cash_y = pl["rate"] - 4
+        if excess > 40 and pre["roi"] > cash_y:
             idle_qs.append(e["q"])
-        carry += excess * (pl["spread"] + 4) / 400 * TAX
-    if carry >= 4 and idle_qs:
+            roi_seen.append(pre["roi"])
+            # ×0.5: отдача падает по мере роста вложений, поэтому считаем осторожно
+            lost += excess * (pre["roi"] - cash_y) / 400 * TAX * 0.5
+    if lost >= 4 and idle_qs:
         span = f"Ходы {idle_qs[0] + 1}–{idle_qs[-1] + 1}" if len(idle_qs) > 1 else f"Ход {idle_qs[0] + 1}"
-        mistakes.append({"q": idle_qs[0], "span": span, "title": "Деньги лежали, а долг стоял",
-                         "detail": f"В {len(idle_qs)} кв. на счёте было больше {CASH_BUFFER} млн при непогашенном долге. "
-                                   f"Разница ставок съела около {nf(carry, 1)} млн. Лишнее лучше гасить или вкладывать.",
-                         "cost": carry})
+        mistakes.append({"q": idle_qs[0], "span": span, "title": "Деньги лежали без дела",
+                         "detail": f"В {len(idle_qs)} кв. на счёте было больше {CASH_BUFFER} млн. Там они приносили "
+                                   f"ставку ЦБ − 4%, а оборудование давало ≈{nf(sum(roi_seen) / len(roi_seen))}% в год. "
+                                   f"Упущено около {nf(lost, 1)} млн.",
+                         "cost": lost})
         for q in idle_qs:
             flags[q] = flags[q] if flags[q] == "bad" else "warn"
 
-    # 7. Недоинвестирование
+    # 9. Недоинвестирование
     under = [e["q"] for e in log if e["d"]["capex"] < e["pl"]["da"]]
     if len(under) >= max(5, len(log) // 2):
         rev0, rev1 = 144.0, s["last_rev"]
         cost = max(0.0, (400 - s["B"]) / 400 * 144 * 0.22 * 4 * TAX)
         mistakes.append({"q": under[0], "span": f"{len(under)} из {len(log)} ходов",
-                         "title": "Мощности проедались",
-                         "detail": f"Вложения были меньше износа (~6 млн в квартал). Основные средства "
+                         "title": "Оборудование изнашивалось",
+                         "detail": f"Вложения были меньше износа (~6 млн в квартал). Оборудование "
                                    f"{nf(400)} → {nf(s['B'])} млн, выручка {nf(rev0)} → {nf(rev1)} млн в квартал.",
                          "cost": cost})
 
@@ -149,6 +173,9 @@ def analyze(s):
         goods.append(f"Верно защитились или усилились на событиях: {good_choices} раз")
     if not g["bad"] and equity(s) > EQ0:
         goods.append(f"Капитал вырос: {EQ0} → {nf(equity(s))} млн")
+    if any(e["d"]["debt"] > 0 and e["d"]["capex"] >= e["d"]["debt"] * 0.6 and e["pre"]["roi"] > e["pre"]["debt_rate"]
+           and e["pl"]["lev"] <= 3 for e in log):
+        goods.append("Брали кредит под рост, когда вложения его окупали")
     if s["div"] > 0 and not g["bad"]:
         goods.append(f"Выплатили акционерам {nf(s['div'])} млн")
 
@@ -158,16 +185,15 @@ def analyze(s):
 def render_report(s):
     a = analyze(s)
     g, log = a["grade"], s["log"]
-    out = ["<b>📋 Разбор игры</b>"]
+    out = ["📋 <b>Разбор игры</b>", ""]
     if g["bad"]:
-        out.append(f"Итог: <b>банкротство</b> на ходу {len(log)}. {s['over']}")
+        out.append(f"💀 <b>Банкротство</b> на ходу {len(log)}. {s['over']}")
     else:
-        out.append(f"Итог: <b>{g['name']}</b>, счёт {nf(g['ratio'], 2)}× "
-                   f"(капитал {nf(equity(s))} + дивиденды {nf(s['div'])} против {EQ0} млн)")
+        out.append(f"🏆 <b>{g['name']}</b> · счёт {nf(g['ratio'], 2)}×")
 
     icons = {"ok": "🟢", "warn": "🟡", "bad": "🔴"}
     line = " ".join(f"{e['q'] + 1}{icons[a['flags'][e['q']]]}" for e in log)
-    out.append(f"\n<b>Хронология по ходам</b>\n{line}\n🟢 без ошибок · 🟡 спорное решение · 🔴 серьёзная ошибка")
+    out += ["", "<b>Ходы</b>", line, "<i>🟢 хорошо · 🟡 спорно · 🔴 ошибка</i>"]
 
     ms = sorted(a["mistakes"], key=lambda m: m["q"])
     if ms:
@@ -175,35 +201,42 @@ def render_report(s):
         if g["bad"]:
             crit = [m for m in ms if m["title"] in ("Кассовый разрыв", "Долг/EBITDA выше 3,5")]
             if crit:
-                out.append(f"\n<b>Точка невозврата:</b> {stage(crit[0]['q'])}, {crit[0]['title'].lower()}.")
-        out.append("\n<b>Что пошло не так</b>")
-        for m in ms[:8]:
-            where = m.get("span") or stage(m["q"])
-            star = " ⭐ <i>главная ошибка</i>" if m is top else ""
-            cost = f" · ≈ −{nf(m['cost'], 1)} млн" if m["cost"] >= 0.5 else ""
-            out.append(f"\n<b>{where}</b> — {m['title']}{cost}{star}\n{m['detail']}")
-        if len(ms) > 8:
-            out.append(f"\n…и ещё {len(ms) - 8} мелких замечаний.")
+                out += ["", f"⛔ <b>Точка невозврата:</b> ход {crit[0]['q'] + 1}, {crit[0]['title'].lower()}."]
+        out += ["", f"⭐ <b>Главная ошибка:</b> {top['title'][0].lower() + top['title'][1:]} ({(top.get('span') or 'ход ' + str(top['q'] + 1)).lower()}"
+                    + (f", ≈ −{nf(top['cost'], 1)} млн" if top["cost"] >= 0.5 else "") + ")",
+                top["detail"]]
+        rest = [m for m in ms if m is not top][:7]
+        if rest:
+            items = []
+            for m in rest:
+                where = m.get("span") or f"Ход {m['q'] + 1}"
+                cost = f", ≈ −{nf(m['cost'], 1)} млн" if m["cost"] >= 0.5 else ""
+                items.append(f"<b>{where}: {m['title'][0].lower() + m['title'][1:]}</b>{cost}\n{m['detail']}")
+            out += ["", f"<b>Другие замечания: {len(rest)}</b> (нажмите, чтобы раскрыть)",
+                    "<blockquote expandable>" + "\n\n".join(items) + "</blockquote>"]
     else:
-        out.append("\n<b>Ошибок не найдено.</b> Чистая игра.")
+        out += ["", "✨ <b>Ошибок не найдено.</b> Чистая игра."]
 
     if a["goods"]:
-        out.append("\n<b>Что получилось</b>\n" + "\n".join(f"✅ {x}" for x in a["goods"]))
+        out += ["", "<b>Что получилось</b>"] + [f"✅ {x}" for x in a["goods"]]
 
     tips = []
     titles = {m["title"] for m in ms}
     if "Кассовый разрыв" in titles:
-        tips.append("Держите подушку 40–60 млн и смотрите прогноз денег перед закрытием квартала.")
+        tips.append("Держите на счёте подушку 40–60 млн и смотрите строку «Останется на счёте».")
     if "Долг/EBITDA выше 3,5" in titles:
-        tips.append("Следите за долг/EBITDA: выше 2,5 — сигнал притормозить с кредитами.")
-    if "Деньги лежали, а долг стоял" in titles or "Дорогой кредит лёг на счёт" in titles:
-        tips.append("Долг стоит дороже, чем приносят деньги на счёте: лишнее гасите.")
-    if "Мощности проедались" in titles:
+        tips.append("Долг/EBITDA выше 2,5 — сигнал притормозить с новыми кредитами.")
+    if titles & {"Деньги лежали без дела", "Погасили выгодный кредит", "Кредит не пустили в дело"}:
+        tips.append("Чужие деньги дешевле своих. Пускайте деньги туда, где отдача выше ставки (смотрите 💡), "
+                    "а гасите долг, когда вкладывать уже невыгодно.")
+    if "Вложения не окупали кредит" in titles:
+        tips.append("Перед кредитом под рост сравните отдачу вложений со ставкой: если она ниже, проект не стоит финансировать.")
+    if "Оборудование изнашивалось" in titles:
         tips.append("Вкладывайте хотя бы на уровне износа, иначе выручка тает.")
-    if any("реакция" in t for t in titles):
-        tips.append("На событиях считайте: разовая цена решения против ущерба за все кварталы.")
+    if any(t.startswith("Реакция") for t in titles):
+        tips.append("На событиях сравнивайте цену решения с ущербом за все кварталы его действия.")
     if "Дивиденды не вовремя" in titles:
         tips.append("Дивиденды платите из излишка, а не из подушки.")
     if tips:
-        out.append("\n<b>В следующий раз</b>\n" + "\n".join(f"• {t}" for t in tips[:4]))
+        out += ["", "<b>В следующий раз</b>"] + [f"• {t}" for t in tips[:3]]
     return "\n".join(out)
