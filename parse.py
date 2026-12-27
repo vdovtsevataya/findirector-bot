@@ -49,3 +49,34 @@ def parse_decision(text, G):
                     continue
                 changes[key] = v
     return changes, errors
+
+
+def validate(raw, G):
+    """Проверяет числа, пришедшие от нейросети: {"capex","debt","div","ev"} (ev с 1). Возвращает (изменения, ошибки)."""
+    changes, errors = {}, []
+    if raw.get("capex") is not None:
+        v = max(0, raw["capex"])
+        if v > LIMITS["capex"][1]:
+            errors.append(f"Вложения: не больше {LIMITS['capex'][1]} млн за квартал.")
+        else:
+            changes["capex"] = v
+    if raw.get("debt") is not None:
+        v = raw["debt"]
+        if v > LIMITS["take"][1]:
+            errors.append(f"Банк даёт не больше {LIMITS['take'][1]} млн за квартал.")
+        elif -v > G["debt"]:
+            errors.append(f"Нельзя погасить {-v}: долг всего {round(G['debt'])} млн.")
+        else:
+            changes["debt"] = v
+    if raw.get("div") is not None:
+        v = max(0, raw["div"])
+        if v > LIMITS["div"][1]:
+            errors.append(f"Дивиденды: не больше {LIMITS['div'][1]} млн за квартал.")
+        elif v > 0 and G["lev"] > 3.5:
+            errors.append("Дивиденды сейчас запрещены банком: долг/EBITDA выше 3,5.")
+        else:
+            changes["div"] = v
+    ev = G["events"][G["q"]]
+    if raw.get("ev") is not None and ev.get("choices") and 1 <= raw["ev"] <= len(ev["choices"]):
+        changes["ev"] = raw["ev"] - 1
+    return changes, errors

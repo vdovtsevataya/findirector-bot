@@ -9,12 +9,13 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import views
 from analysis import render_report
 from engine import NQ, allowed, current_event, defaults, new_game, q_label, step
-from parse import parse_decision
+import llm
+from parse import parse_decision, validate
 
 router = Router()
 # Игры хранятся в памяти: user_id -> {"G": состояние, "D": решения, "R": итог квартала}
@@ -63,7 +64,7 @@ async def cb_rules(cb: CallbackQuery):
 async def cb_start(cb: CallbackQuery):
     G = new_game()
     D = defaults(G)
-    GAMES[cb.from_user.id] = {"G": G, "D": D, "R": None, "mid": None}
+    GAMES[cb.from_user.id] = {"G": G, "D": D, "R": None, "mid": None, "board": None}
     await cb.answer("Поехали!")
     sent = await cb.message.answer(views.play_text(G, D), reply_markup=views.play_kb(G, D))
     GAMES[cb.from_user.id]["mid"] = sent.message_id
@@ -105,6 +106,16 @@ async def cb_close(cb: CallbackQuery):
     except TelegramBadRequest:
         pass
     await cb.message.answer(views.result_text(G, pl, ql), reply_markup=views.result_kb(G))
+    # Совет директоров в конце 1-го и 2-го года
+    if llm.enabled() and G["q"] in (4, 8) and not G["over"]:
+        await cb.bot.send_chat_action(cb.message.chat.id, "typing")
+        question = await llm.board_question(G)
+        if question:
+            g["board"] = question
+            await cb.message.answer(
+                f"🏛 <b>Совет директоров</b>\n{question}\n\n<i>Ответьте своими словами одним сообщением.</i>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                    text="Пропустить", callback_data="skipboard")]]))
 
 
 @router.callback_query(F.data == "next")
@@ -118,11 +129,18 @@ async def cb_next(cb: CallbackQuery):
         await cb.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
         pass
+    g["board"] = None
     G = g["G"]
     if G["q"] >= NQ or G["over"]:
         await cb.message.answer_photo(BufferedInputFile(views.chart_png(G), "capital.png"),
                                       caption=views.end_text(G))
-        await cb.message.answer(render_report(G))
+        report = render_report(G)
+        await cb.message.answer(report)
+        if llm.enabled():
+            await cb.bot.send_chat_action(cb.message.chat.id, "typing")
+            review = await llm.final_review(G, report)
+            if review:
+                await cb.message.answer(f"🧑‍🏫 <b>Комментарий наставника</b>\n{review}")
         await cb.message.answer(f"<i>Поделиться:</i>\n<code>{views.share_text(G)}</code>",
                                 reply_markup=views.end_kb())
     else:
@@ -139,24 +157,20 @@ async def cb_report(cb: CallbackQuery):
         await cb.message.answer(render_report(g["G"]))
 
 
-@router.message(F.text & ~F.text.startswith("/"))
-async def on_text(m: Message, bot: Bot):
-    """Решение, написанное своими словами: «вложить 45, взять 70»."""
-    g = GAMES.get(m.from_user.id)
-    if not g or g["G"]["over"] or g["G"]["q"] >= NQ:
-        await m.answer("Чтобы начать игру, нажмите /start")
-        return
-    changes, errors = parse_decision(m.text, g["G"])
-    if not changes and not errors:
-        await m.answer("Не понял решение. Напишите, например: <i>вложить 45</i>, <i>взять 70</i>, "
-                       "<i>погасить 30</i>, <i>дивиденды 5</i>. Можно несколько сразу.")
-        return
-    g["D"].update(changes)
-    if errors:
-        await m.answer("⚠️ " + "\n⚠️ ".join(errors))
-    if not changes:
-        return
-    # убираем кнопки у прежнего экрана хода и присылаем обновлённый
+@router.callback_query(F.data == "skipboard")
+async def cb_skipboard(cb: CallbackQuery):
+    g = GAMES.get(cb.from_user.id)
+    if g:
+        g["board"] = None
+    await cb.answer("Пропущено")
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+
+
+async def show_play(m: Message, bot: Bot, g):
+    """Убираем кнопки у прежнего экрана хода и присылаем обновлённый."""
     if g.get("mid"):
         try:
             await bot.edit_message_reply_markup(chat_id=m.chat.id, message_id=g["mid"], reply_markup=None)
@@ -164,6 +178,57 @@ async def on_text(m: Message, bot: Bot):
             pass
     sent = await m.answer(views.play_text(g["G"], g["D"]), reply_markup=views.play_kb(g["G"], g["D"]))
     g["mid"] = sent.message_id
+
+
+HELP_TEXT = ("Не понял решение. Напишите, например: <i>вложить 45</i>, <i>взять 70</i>, "
+             "<i>погасить 30</i>, <i>дивиденды 5</i>. Можно несколько сразу.")
+
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def on_text(m: Message, bot: Bot):
+    """Текст игрока: ответ совету директоров, решение своими словами или вопрос."""
+    g = GAMES.get(m.from_user.id)
+    if not g or g["G"]["over"] or g["G"]["q"] >= NQ:
+        if llm.enabled() and g:
+            await bot.send_chat_action(m.chat.id, "typing")
+            reply = await llm.answer(m.text, g["G"])
+            if reply:
+                await m.answer(reply + "\n\n<i>Новая игра: /start</i>")
+                return
+        await m.answer("Чтобы начать игру, нажмите /start")
+        return
+
+    # 1. Ответ совету директоров
+    if g.get("board"):
+        question, g["board"] = g["board"], None
+        await bot.send_chat_action(m.chat.id, "typing")
+        fb = await llm.board_feedback(question, m.text, g["G"])
+        await m.answer(f"🏛 <b>Совет директоров</b>\n{fb}" if fb else "Совет принял ваш ответ к сведению.")
+        return
+
+    # 2. Простые команды распознаём без нейросети
+    changes, errors = parse_decision(m.text, g["G"])
+
+    # 3. Сложная фраза или вопрос — нейросеть
+    if not changes and not errors and llm.enabled():
+        await bot.send_chat_action(m.chat.id, "typing")
+        raw = await llm.understand(m.text, g["G"], g["D"])
+        if raw and raw["question"]:
+            reply = await llm.answer(m.text, g["G"], g["D"])
+            await m.answer(f"🧑‍🏫 {reply}" if reply else "Не получилось ответить, попробуйте ещё раз.")
+            return
+        if raw:
+            changes, errors = validate(raw, g["G"])
+
+    if not changes and not errors:
+        await m.answer(HELP_TEXT + ("\nА ещё можно задать вопрос, например: <i>что такое EBITDA?</i>"
+                                    if llm.enabled() else ""))
+        return
+    g["D"].update(changes)
+    if errors:
+        await m.answer("⚠️ " + "\n⚠️ ".join(errors))
+    if changes:
+        await show_play(m, bot, g)
 
 
 async def main():
